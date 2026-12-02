@@ -1,0 +1,22 @@
+services:
+  plate-trial:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mask-plate-combinator:1.0.0
+    container_name: mask-plate-combinator
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷里，容器重建后旧版台账与试算历史仍在
+      PLATE_DB_PATH: /app/data/plates.db
+      # 首次启动且 plates 表为空时，预置 B0001/B0002 两张演示旧版
+      SEED_DEMO: "1"
+      TZ: Asia/Shanghai
+    volumes:
+      - plate-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  plate-data:
+    name: mask_plate_data

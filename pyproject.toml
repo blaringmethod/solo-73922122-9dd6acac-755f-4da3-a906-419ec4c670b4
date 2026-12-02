@@ -1,0 +1,14 @@
+[project]
+name = "mask-plate-combinator"
+version = "1.0.0"
+description = "8x8 纹样底版合版试算：FastAPI + SQLite + 子集 DP 最少新遮盖版"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
