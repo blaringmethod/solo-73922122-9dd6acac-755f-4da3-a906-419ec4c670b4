@@ -56,7 +56,7 @@ bash scripts/demo.sh
 测试与静态检查：
 
 ```bash
-.venv/bin/python -m pytest          # 92 个用例
+.venv/bin/python -m pytest          # 107 个用例
 .venv/bin/python -m pyflakes app tests scripts
 ```
 
@@ -77,7 +77,15 @@ bash scripts/demo.sh
 4. 对新试算（返回里的新 `trial_id`）再登记其 `new_plates[0].no` 并重算：
    新制版数 **1 → 0**，7 份单全部由 `B0001/B0003/B0004` 承接。
 5. 也可直接 `POST /api/plates` 登记任意实际制好的版（`{ "mask": ["A1", ...], "code": "B0009" }`），
-   之后任何重算/新试算都会把它当旧版。
+   之后任何重算/新试算都会把它当旧版。**版号规则**：
+   - 不传 `code` 走自动领号：从原本要发的 B 系列号（`B0001`、`B0002` …，与自增 rowid
+     同语义）起，取**第一个未被占用**的号；手填过的靠后版号（如 `B0005`）只会被顺延
+     跳过（`B0003`、`B0004`、`B0006`…），不会再把自动领号卡死在 409。
+   - 传入已存在的 `code` 仍返回 409：整笔事务回滚，台账不留新记录，也不消耗自动号序列。
+   - 并发登记同一个号时，SQLite 写锁串行化：先入账者得号；后办的自动登记顺延选下一个
+     空闲号，后办的手填登记退回 409。
+   - 登记回执即 `PlateOut`：含实发 `code`（版号）、`id` 与完整 `mask_cells`（遮格）；
+     重算只取调用时刻已入账的版，选中该版时版号与遮格与回执完全一致。
 
 退回演示：把某单的 `must_mask` 与 `must_keep` 写成同一格（如都含 `B2`）→ 422；
 `orders` 给 15 份 → 422；坐标写 `Z9` → 422；重复版号 → 409。
@@ -88,7 +96,7 @@ bash scripts/demo.sh
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查、版/试算计数 |
 | GET | `/api/plates` | 全部已入账遮盖版（含完整遮格） |
-| POST | `/api/plates` | 登记车间新制好的版（`mask` 坐标列表，可选 `code/note`） |
+| POST | `/api/plates` | 登记车间新制好的版（`mask` 坐标列表，可选 `code/note`）；不传 `code` 自动领第一个空闲 B 系列号，占用号顺延 |
 | GET | `/api/plates/{id}` | 查询单张版 |
 | POST | `/api/trials` | 提交试算（1–14 单），即时求解并留档 |
 | GET | `/api/trials` | 试算历史（新→旧，含父试算链） |
@@ -127,7 +135,7 @@ app/
   grid.py        8×8 坐标解析/序列化（A1–H8 ↔ 0..63 行主序索引、位掩码）
   schemas.py     Pydantic v2 模型：入参校验、同单必遮/必留冲突退回、/docs 示例与响应模型
   solver.py      核心求解：旧版兼容判定 + 子集 DP 最少分组
-  storage.py     SQLite（plates / trials 两表），短连接、WAL、只追加；版号冲突 409
+  storage.py     SQLite（plates / trials 两表），短连接、WAL、只追加；单写事务内自动选号，手填冲突 409
   demo_data.py   /docs 与演示脚本共用的 7 单场景与两张种子旧版
   main.py        FastAPI 应用工厂、全部路由、统一 422/404/409 错误信封、中文首页
 tests/           grid 单测、solver 单测（含 60 组随机实例与独立暴力分区对拍）、API 全流程
@@ -150,16 +158,40 @@ Dockerfile / docker-compose.yml / .dockerignore / requirements*.txt / pyproject.
 4. 持久化层对 `plates` 只有 `INSERT/SELECT`，没有任何更新遮格的路径；每次试算与
    重算都新开 SQLite 连接读取当前台账，满足“试算不改旧版、只用取数时已入账旧版、
    途中可登记新版”。
+5. **版号分配（修复后）**：登记在单个 `BEGIN IMMEDIATE` 写事务内完成，写锁把并发
+   请求串行化。手填 `code` 与现有版号冲突时整笔回滚并返回 409——无残留行、自增序列
+   不前进（即不消耗自动号）；不传 `code` 时，从“原本要发的 B 系列号”
+   （`max(sqlite_sequence.seq+1, 现存最大 rowid+1)`，与旧实现的候选起点同语义）起，
+   扫描台账取第一个未被占用的号，因此手填的靠后版号只会被顺延跳过。旧实现“先插
+   `__pending_` 占位行再 UPDATE 正式版号”的两段式写法已移除（这是撞号后 rowid 被
+   永久卡在同一号、重启也无法恢复的根因）；启动时会顺手清理历史上可能残留的
+   `__pending_` 孤儿行，已被旧实现卡死的库打开即自愈。
 
 ## 6. 实测结果（本次交付前在沙箱内执行）
 
-- `python -m pytest`：**92 passed**（含坐标校验、标准场景断言、边界、
-  60 个随机小实例与独立暴力枚举所有“旧版分配子集 × 集合划分”的最优值对拍、
-  API 校验/404/409/完整 2→1→0 流程、跨“进程重启”SQLite 持久化、种子幂等）。
+- `python -m pytest`：**107 passed**（原 93 个用例全绿，新增 14 个：
+  `tests/test_numbering.py` 10 个、`tests/test_concurrency.py` 4 个）。覆盖坐标校验、
+  标准场景、边界、60 个随机小实例与独立暴力枚举的最优值对拍、API 校验/404/409、
+  完整 2→1→0 流程、跨“进程重启”SQLite 持久化、种子幂等，以及本次修复的编号规则与
+  并发抢号不变量。
 - `pyflakes app tests scripts`：无告警；`compileall` 通过；`docker-compose.yml`
   YAML 解析与关键字段核对通过。
+- **编号修复专项（真实 uvicorn + HTTP，临时库）**：
+  - 手填靠后版号 `B0005` 后连续自动登记：依次发 `B0002/B0003/B0004/B0006/B0007/B0008`，
+    正确跨过占用号，两条登记入口均不再出现 409（修复前同一位置持续 409、重启无效，
+    已先在旧代码上复现）。
+  - 手填撞号 `B0005` → 409，且登记前后 `GET /api/plates` 台账完全一致（无新记录、
+    无 `__pending_` 占位行）；随后自动登记仍正常顺延。
+  - 模拟旧实现卡死现场（`sqlite_sequence.seq=4`、最大 rowid=5 且 `B0005` 被手填、
+    残留 `__pending_` 行）：用新代码打开后占位行被清理，自动登记恢复并发出
+    `B0006/B0007`，既有版号与版 ID 原样保留。
+  - 按试算建议登记的回执含实发版号与遮格；重算后选中该版时 `plate_code` 与
+    `mask_cells` 与回执完全一致；建议入口手填撞号同样 409 且不留记录。
+  - 并发：手填与自动同时争同一号跑 10 轮（两种先后时序均出现）——先入账者得号，
+    后办的自动登记顺延成功、后办的手填登记 409；另跑 16 路并发自动登记，
+    16 个回执全部 201 且版号两两不重复。
 - 真实 uvicorn（`python -m uvicorn app.main:app`，全新临时 SQLite + `SEED_DEMO=1`）
-  上运行 `scripts/demo_flow.py`：**全部断言 PASS，退出码 0**。关键实测输出：
+  上运行 `scripts/demo_flow.py`：**全部断言 PASS，退出码 0**，标准 `2→1→0` 叙事不变：
   - 首次试算：`new_plate_count = 2`，`D1 -> 旧版 B0001 [A1,B1,A2,B2]`；
     新版 #1 `[A3,B3,C3,D3,E3]` 接 D2/D3/D4；新版 #2 `[F6,G6,H6,F7,G7,H7]` 接 D5/D6/D7。
   - 登记新版 #1 为 `B0003` 后重算（试算 #2，parent=1）：`new_plate_count = 1`，
@@ -169,22 +201,30 @@ Dockerfile / docker-compose.yml / .dockerignore / requirements*.txt / pyproject.
   - 同格冲突 → 422（文案含“同一格既必遮又必留（B2）…本次试算退回”）；
     15 单 → 422；`Z9` → 422；重复版号 `B0001` → 409。
   - `GET /api/plates` 4 张、`GET /api/trials` 3 条父子链记录，时间戳正常。
+- **原 SQLite 库兼容**：复制仓库自带的 `data/plates.db`（旧表结构、0 行）用新代码
+  直接打开，健康检查正常、首发自动号仍为 `B0001`，手填/自动跨号规则生效；原始库
+  文件本身保持未改动。
 - 真实 HTTP 下 `GET /docs` → 200 且页面含 Swagger UI；`GET /openapi.json` →
-  200，7 个路径 9 个操作；`TrialCreate` schema 含预填 example（7 单场景）；
-  首页 `/` → 200 中文导航页。
+  200，7 个路径；`TrialCreate` schema 含预填 example（7 单场景）；首页 `/` →
+  200 中文导航页。
 - API 测试中专门断言：试算/重算前后旧版 `B0001` 的遮格完全不变；用同一 SQLite
-  文件新建 app（模拟容器重启）后 4 张版、3 条试算仍在。
+  文件新建 app（模拟容器重启）后台账与试算仍在。
 
 ## 7. 余项与已知边界
 
 - **沙箱无 Docker**：本环境没有 docker CLI/daemon/socket，未能实际执行
-  `docker compose up --build`；Dockerfile 依赖版本与本地已验证的 venv 完全一致
-  （fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.10.4，均有 Python 3.12 wheel），
-  启动命令与本地实测命令同形。交付环境若有 Docker，按第 1 节即可起栈；若构建期
-  无法访问 PyPI，需先配置镜像源或预置基础镜像。
+  `docker compose up --build`；Dockerfile 依赖版本与本地已验证的环境完全一致
+  （fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.10.4），启动命令与本地实测命令同形
+  （本地实测 Python 3.11，镜像内为 Python 3.12，均在 `requires-python >=3.11` 范围内）。
+  交付环境若有 Docker，按第 1 节即可起栈；若构建期无法访问 PyPI，需先配置镜像源或
+  预置基础镜像。
 - 服务目前**无鉴权/多租户**，定位为工坊内网合版试算工具；如需对外应加认证与
   访问控制。
-- SQLite 为单机库，适合单工坊低并发；WAL 下短连接读写，未做高并发压测。
+- SQLite 为单机库，适合单工坊低并发；登记路径用 `BEGIN IMMEDIATE` 单写事务串行化，
+  已在 16 线程并发下验证版号唯一、无死锁、无 409 误伤，但未做更高压力的压测。
+- 自动版号固定为 B 系列 `B` + 至少 4 位数字（超过 9999 自然加宽为 `B10000`）；手填
+  版号不受命名限制（仍受 `code` 字符 pattern 约束），非 B 系列手填号不参与自动选号
+  扫描，互不影响。
 - 业务约定补充：若某单**没有任何必遮格**，系统判定 `mode=direct`（无需遮盖版、
   直接用底版，必留格自然全保留），不计新制版；若工坊规定“每单必须挂一张版”，
   可在提交校验中要求 `must_mask` 非空（一行 Pydantic 约束即可）。
@@ -193,7 +233,7 @@ Dockerfile / docker-compose.yml / .dockerignore / requirements*.txt / pyproject.
   写接口，排法以试算结果为准并留档）。
 - 演示脚本的完整 `2→1→0` 叙事依赖干净演示库；重复运行前 `docker compose down -v`
   或使用新的 `PLATE_DB_PATH`。
-- FastAPI 自带的 `/docs`（Swagger UI）默认从 jsDelivr CDN 加载 swagger-ui 资源
-  （本沙箱实测 CDN 可达）；若车间内网完全离线，可把 `swagger-ui-dist` 静态资源
-  放入 `app/static/` 并通过 `get_swagger_ui_html(..., swagger_js_url=...)` 挂载本地
-  路径，接口本身不依赖任何前端资源。
+- FastAPI 自带的 `/docs`（Swagger UI）默认从 jsDelivr CDN 加载 swagger-ui 资源；
+  若车间内网完全离线，可把 `swagger-ui-dist` 静态资源放入 `app/static/` 并通过
+  `get_swagger_ui_html(..., swagger_js_url=...)` 挂载本地路径，接口本身不依赖任何
+  前端资源。

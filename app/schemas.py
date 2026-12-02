@@ -86,7 +86,10 @@ class PlateCreate(BaseModel):
         min_length=1,
         max_length=32,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_\-]*$",
-        description="版号（可选）；不传则按自增 id 生成 B0001、B0002…",
+        description=(
+            "版号（可选）；不传则自动领 B 系列号：从原本要发的 B0001、B0002… 起，"
+            "取第一个未被占用的号，自动跳过已手填占用的版号。传入的版号若已存在则返回 409"
+        ),
         examples=["B0003"],
     )
     note: Optional[str] = Field(default=None, max_length=200, description="版备注（可选）")
